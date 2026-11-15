@@ -1,0 +1,401 @@
+//go:build windows
+
+package print
+
+import (
+	"encoding/binary"
+	"fmt"
+	"image"
+	"image/draw"
+	"runtime"
+	"syscall"
+	"unsafe"
+)
+
+// GDI printing: put a raster image onto a page.
+//
+// This is the shared bottom half of every pixel format. PDF and HTML both
+// reduce to "render to bitmaps, then print the bitmaps", so they render
+// through whatever the OS provides and then land here. Keeping the device
+// handling in one place means the page setup, scaling and cleanup are written
+// and tested once.
+var (
+	gdi32 = syscall.NewLazyDLL("gdi32.dll")
+
+	procCreateDCW         = gdi32.NewProc("CreateDCW")
+	procDeleteDC          = gdi32.NewProc("DeleteDC")
+	procStartDocW         = gdi32.NewProc("StartDocW")
+	procEndDoc            = gdi32.NewProc("EndDoc")
+	procStartPage         = gdi32.NewProc("StartPage")
+	procEndPage           = gdi32.NewProc("EndPage")
+	procStretchDIBits     = gdi32.NewProc("StretchDIBits")
+	procGetDeviceCaps     = gdi32.NewProc("GetDeviceCaps")
+	procSetStretchBltMode = gdi32.NewProc("SetStretchBltMode")
+	procAbortDoc          = gdi32.NewProc("AbortDoc")
+)
+
+// GetDeviceCaps indices we use.
+const (
+	capHorzRes         = 8   // printable width in pixels
+	capVertRes         = 10  // printable height in pixels
+	capLogPixelsX      = 88  // horizontal DPI
+	capLogPixelsY      = 90  // vertical DPI
+	capPhysicalWidth   = 110 // full page width incl. unprintable margin
+	capPhysicalHeight  = 111
+	capPhysicalOffsetX = 112 // left unprintable margin
+	capPhysicalOffsetY = 113
+)
+
+const (
+	srcCopy         = 0x00CC0020
+	diRGBColors     = 0
+	biRGB           = 0
+	stretchHalftone = 4 // best quality downscale; matters for barcodes
+)
+
+// docInfoGDI mirrors Win32 DOCINFOW. Distinct from docInfo1 (DOC_INFO_1W) in
+// winspool_windows.go: different API, different struct, and conflating them
+// corrupts the stack.
+type docInfoGDI struct {
+	cbSize       int32
+	lpszDocName  *uint16
+	lpszOutput   *uint16
+	lpszDatatype *uint16
+	fwType       uint32
+}
+
+type bitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+// printerDC wraps a device context for one print job.
+type printerDC struct {
+	hdc      uintptr
+	started  bool
+	pageOpen bool
+}
+
+// openPrinterDC creates a device context for a named printer, on its default
+// paper.
+func openPrinterDC(printer string) (*printerDC, error) {
+	return openPrinterDCOn(printer, nil)
+}
+
+// openPrinterDCOn creates a device context with the given DEVMODE (from
+// paperDevMode), or on the printer's default settings when devmode is nil.
+func openPrinterDCOn(printer string, devmode []byte) (*printerDC, error) {
+	driver, err := syscall.UTF16PtrFromString("WINSPOOL")
+	if err != nil {
+		return nil, err
+	}
+	device, err := syscall.UTF16PtrFromString(printer)
+	if err != nil {
+		return nil, fmt.Errorf("print: bad printer name: %w", err)
+	}
+
+	var dm unsafe.Pointer
+	if len(devmode) > 0 {
+		dm = unsafe.Pointer(&devmode[0])
+	}
+	hdc, _, callErr := procCreateDCW.Call(
+		uintptr(unsafe.Pointer(driver)),
+		uintptr(unsafe.Pointer(device)),
+		0, uintptr(dm),
+	)
+	runtime.KeepAlive(devmode)
+	if hdc == 0 {
+		return nil, fmt.Errorf("%w: %q (CreateDC: %v)", ErrPrinterNotFound, printer, callErr)
+	}
+	return &printerDC{hdc: hdc}, nil
+}
+
+// DEVMODEW offsets and flags for setting a job's paper. The offsets are fixed
+// by the struct's layout: 32 WCHARs of device name, four WORDs, dmFields,
+// then dmOrientation, dmPaperSize, dmPaperLength and dmPaperWidth.
+const (
+	dmFieldsOffset      = 72
+	dmPaperSizeOffset   = 78
+	dmPaperLengthOffset = 80
+	dmPaperWidthOffset  = 82
+
+	dmPaperSizeFlag   = 0x00000002
+	dmPaperLengthFlag = 0x00000004
+	dmPaperWidthFlag  = 0x00000008
+	dmFormNameFlag    = 0x00010000
+	dmPaperUser       = 256 // DMPAPER_USER: the size is in dmPaperWidth/Length
+
+	dmOutBuffer = 2 // DM_OUT_BUFFER
+	dmInBuffer  = 8 // DM_IN_BUFFER
+)
+
+// paperDevMode returns the printer's default settings with the paper set to
+// p, merged and checked by its driver. It returns nil when the driver will
+// not say, and the job then prints on the default paper, scaled as before:
+// a driver quirk should cost sharpness, not the label.
+func paperDevMode(printer string, p paperSize) []byte {
+	name, err := syscall.UTF16PtrFromString(printer)
+	if err != nil {
+		return nil
+	}
+	var h uintptr
+	if r, _, _ := procOpenPrinterW.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&h)), 0); r == 0 {
+		return nil
+	}
+	defer procClosePrinter.Call(h)
+
+	n, _, _ := procDocumentPropertiesW.Call(0, h, uintptr(unsafe.Pointer(name)), 0, 0, 0)
+	size := int(int32(n))
+	if size < dmPaperWidthOffset+2 {
+		return nil
+	}
+	in := make([]byte, size)
+	r, _, _ := procDocumentPropertiesW.Call(0, h, uintptr(unsafe.Pointer(name)),
+		uintptr(unsafe.Pointer(&in[0])), 0, dmOutBuffer)
+	if int32(r) < 0 {
+		return nil
+	}
+
+	fields := binary.LittleEndian.Uint32(in[dmFieldsOffset:])
+	fields = fields&^dmFormNameFlag | dmPaperSizeFlag | dmPaperLengthFlag | dmPaperWidthFlag
+	binary.LittleEndian.PutUint32(in[dmFieldsOffset:], fields)
+	binary.LittleEndian.PutUint16(in[dmPaperSizeOffset:], dmPaperUser)
+	binary.LittleEndian.PutUint16(in[dmPaperLengthOffset:], uint16(p.h))
+	binary.LittleEndian.PutUint16(in[dmPaperWidthOffset:], uint16(p.w))
+
+	out := make([]byte, size)
+	r, _, _ = procDocumentPropertiesW.Call(0, h, uintptr(unsafe.Pointer(name)),
+		uintptr(unsafe.Pointer(&out[0])), uintptr(unsafe.Pointer(&in[0])), dmInBuffer|dmOutBuffer)
+	if int32(r) < 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *printerDC) caps(index int) int {
+	v, _, _ := procGetDeviceCaps.Call(p.hdc, uintptr(index))
+	return int(int32(v))
+}
+
+func (p *printerDC) startDoc(jobName string) error {
+	name, _ := syscall.UTF16PtrFromString(jobName)
+	di := docInfoGDI{
+		cbSize:      int32(unsafe.Sizeof(docInfoGDI{})),
+		lpszDocName: name,
+	}
+	r, _, callErr := procStartDocW.Call(p.hdc, uintptr(unsafe.Pointer(&di)))
+	if int32(r) <= 0 {
+		return fmt.Errorf("print: StartDoc failed: %v", callErr)
+	}
+	p.started = true
+	return nil
+}
+
+func (p *printerDC) startPage() error {
+	r, _, callErr := procStartPage.Call(p.hdc)
+	if int32(r) <= 0 {
+		return fmt.Errorf("print: StartPage failed: %v", callErr)
+	}
+	p.pageOpen = true
+	return nil
+}
+
+func (p *printerDC) endPage() error {
+	r, _, callErr := procEndPage.Call(p.hdc)
+	p.pageOpen = false
+	if int32(r) <= 0 {
+		return fmt.Errorf("print: EndPage failed: %v", callErr)
+	}
+	return nil
+}
+
+func (p *printerDC) endDoc() error {
+	r, _, callErr := procEndDoc.Call(p.hdc)
+	p.started = false
+	if int32(r) <= 0 {
+		return fmt.Errorf("print: EndDoc failed: %v", callErr)
+	}
+	return nil
+}
+
+// close releases the DC, aborting any half-finished job.
+//
+// Abort rather than silently completing: a job that failed partway should not
+// emerge as a partial label, which on a thermal roll is indistinguishable
+// from a hardware fault and wastes stock.
+func (p *printerDC) close() {
+	if p.hdc == 0 {
+		return
+	}
+	if p.pageOpen || p.started {
+		procAbortDoc.Call(p.hdc)
+	}
+	procDeleteDC.Call(p.hdc)
+	p.hdc = 0
+}
+
+// drawImage places img on the current page, scaled to fit.
+//
+// Scaling preserves aspect ratio. A stretched barcode is an unscannable
+// barcode, so distorting to fill the page is never the right default.
+func (p *printerDC) drawImage(img image.Image, scaleToFit bool) error {
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("print: image has no pixels")
+	}
+
+	// Convert to a 32-bit BGRA top-down DIB, which is what StretchDIBits
+	// consumes directly. Going through RGBA first handles every source
+	// format (paletted PNG, grayscale, CMYK JPEG) without special cases.
+	rgba, ok := img.(*image.RGBA)
+	if !ok || rgba.Bounds() != bounds {
+		conv := image.NewRGBA(bounds)
+		draw.Draw(conv, bounds, img, bounds.Min, draw.Src)
+		rgba = conv
+	}
+
+	// RGBA -> BGRA. A full page at 600dpi is tens of millions of pixels, so
+	// this is the hot path of the whole pixel pipeline: slicing four bytes at
+	// a time lets the compiler drop the per-component bounds checks that an
+	// x*4+n form pays on every single write.
+	pixels := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		srcRow := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		dstRow := pixels[y*w*4 : (y+1)*w*4]
+		for x := 0; x+4 <= len(srcRow); x += 4 {
+			s := srcRow[x : x+4 : x+4]
+			d := dstRow[x : x+4 : x+4]
+			d[0], d[1], d[2], d[3] = s[2], s[1], s[0], s[3]
+		}
+	}
+
+	bi := bitmapInfoHeader{
+		Size:  uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		Width: int32(w),
+		// Negative height means a top-down DIB, matching Go's image layout.
+		// With a positive height GDI reads the rows bottom-up and the page
+		// comes out mirrored vertically.
+		Height:      int32(-h),
+		Planes:      1,
+		BitCount:    32,
+		Compression: biRGB,
+		SizeImage:   uint32(w * h * 4),
+	}
+
+	destW := p.caps(capHorzRes)
+	destH := p.caps(capVertRes)
+	if destW <= 0 || destH <= 0 {
+		return fmt.Errorf("print: printer reported no printable area")
+	}
+
+	dx, dy, dw, dh := 0, 0, destW, destH
+	if scaleToFit {
+		// Fit inside the printable area, centred. A page that already fills
+		// it is copied pixel for pixel (fitScale).
+		scale := fitScale(w, h, destW, destH)
+		dw = int(float64(w) * scale)
+		dh = int(float64(h) * scale)
+		dx = (destW - dw) / 2
+		dy = (destH - dh) / 2
+	}
+
+	// Halftone gives the best downscale quality. It matters here: a barcode
+	// downscaled with the default mode loses bar edges and stops scanning.
+	procSetStretchBltMode.Call(p.hdc, stretchHalftone)
+
+	r, _, callErr := procStretchDIBits.Call(
+		p.hdc,
+		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh), // destination
+		0, 0, uintptr(w), uintptr(h), // source
+		uintptr(unsafe.Pointer(&pixels[0])),
+		uintptr(unsafe.Pointer(&bi)),
+		diRGBColors,
+		srcCopy,
+	)
+	if int32(r) == 0 {
+		return fmt.Errorf("print: StretchDIBits failed: %v", callErr)
+	}
+	return nil
+}
+
+// printImages sends a sequence of rendered pages to a printer as one job, on
+// its default paper.
+func printImages(printer, jobName string, pages []image.Image, opts Options) error {
+	return printImagesOn(printer, jobName, pages, opts, nil)
+}
+
+// printImagesOn is printImages with the job's settings from paperDevMode
+// (nil for the printer's defaults).
+func printImagesOn(printer, jobName string, pages []image.Image, opts Options, devmode []byte) error {
+	if len(pages) == 0 {
+		return fmt.Errorf("print: nothing to print")
+	}
+	if jobName == "" {
+		jobName = "PrintBridge"
+	}
+
+	dc, err := openPrinterDCOn(printer, devmode)
+	if err != nil {
+		return err
+	}
+	defer dc.close()
+
+	if err := dc.startDoc(jobName); err != nil {
+		return err
+	}
+
+	for i, page := range pages {
+		if err := dc.startPage(); err != nil {
+			return fmt.Errorf("print: page %d: %w", i+1, err)
+		}
+		if err := dc.drawImage(page, true); err != nil {
+			return fmt.Errorf("print: page %d: %w", i+1, err)
+		}
+		if err := dc.endPage(); err != nil {
+			return fmt.Errorf("print: page %d: %w", i+1, err)
+		}
+	}
+
+	return dc.endDoc()
+}
+
+// PrinterDPI reports a printer's reported resolution, used to decide how
+// finely a PDF page should be rasterised.
+func PrinterDPI(printer string) (x, y int, err error) {
+	dc, err := openPrinterDC(printer)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer dc.close()
+	return dc.caps(capLogPixelsX), dc.caps(capLogPixelsY), nil
+}
+
+// printerGeometry reports a printer's resolution and printable area in one
+// device-context open, so a print job does not pay for three.
+//
+// Falls back to 203dpi (the common thermal-label resolution) with no clamp if
+// the printer cannot be queried, which keeps printing working on a device
+// with an unhelpful driver rather than failing outright.
+func printerGeometry(printer string) (dpi, printableW, printableH int) {
+	dc, err := openPrinterDC(printer)
+	if err != nil {
+		return 203, 0, 0
+	}
+	defer dc.close()
+
+	dpi = dc.caps(capLogPixelsX)
+	if dpi <= 0 {
+		dpi = 203
+	}
+	return dpi, dc.caps(capHorzRes), dc.caps(capVertRes)
+}

@@ -1,0 +1,14 @@
+# Line endings are normalised in the repository; each checkout gets its own.
+* text=auto
+
+# cmd.exe misreads labels in a batch file with bare LF endings.
+*.cmd text eol=crlf
+
+# Byte-exact files. A PDF's cross-reference table counts bytes, so a CRLF
+# checkout would break the render test's sample.
+*.pdf binary
+*.syso binary
+*.ico binary
+*.icns binary
+*.exe binary
+*.zip binary

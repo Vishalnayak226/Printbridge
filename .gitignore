@@ -1,0 +1,23 @@
+# Build output
+out/
+
+# Private keys must never be committed. Public certificates in
+# provision/certs/ are fine and arguably should be tracked - they are the
+# trust anchor baked into a shipped installer, so knowing which one a given
+# release carries matters.
+*.key
+*.pem
+printbridge-keys/
+
+# Throwaway cert used only to prove the build pipeline works
+provision/certs/buildtest.crt
+
+# Reference signer build artifacts
+examples/*.exe
+
+# Per-client installers - rebuilt from a URL with Make-Installer, never stored
+installer/printbridge-setup*.exe
+installer/printbridge-mac*.zip
+
+# Local-only test fixtures (private content, never published)
+agent/internal/print/testdata/local-*
