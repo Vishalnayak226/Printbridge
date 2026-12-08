@@ -4,11 +4,13 @@ package print
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -47,11 +49,55 @@ const (
 )
 
 const (
-	srcCopy         = 0x00CC0020
-	diRGBColors     = 0
-	biRGB           = 0
-	stretchHalftone = 4 // best quality downscale; matters for barcodes
+	srcCopy             = 0x00CC0020
+	diRGBColors         = 0
+	biRGB               = 0
+	stretchColorOnColor = 3 // plain stretch: the fallback when a driver refuses halftone
+	stretchHalftone     = 4 // best quality downscale; matters for barcodes
 )
+
+// A label driver that refuses a page now and then takes the same pixels a
+// moment later. ERP 452.1: on a store PC the DeTong DP27 driver refused about
+// one label page in five, on a different page each time, and one refused page
+// lost the whole job, so the operator pressed Retry until a run went through.
+// A refused page is now drawn again on the same page (pageTries), and a job
+// that still loses a page is started again from the top (jobTries); the
+// failed job is aborted first, so the spooler drops it and nothing prints
+// twice.
+const (
+	pageTries   = 4
+	jobTries    = 3
+	stripRows   = 64 // rows per strip on the last page try
+	retryPause  = 150 * time.Millisecond
+	jobPauseFor = 500 * time.Millisecond
+)
+
+// errPageRefused marks a page the driver would not take on any try; only that
+// failure starts the job again.
+var errPageRefused = errors.New("the printer driver did not take the page")
+
+// stretchDIBits puts rows of a 32-bit top-down DIB on the page and reports
+// whether the driver took them. A variable so tests can stand in a driver that
+// refuses.
+var stretchDIBits = func(hdc uintptr, dx, dy, dw, dh, w, h int, bits []byte, bi *bitmapInfoHeader) bool {
+	r, _, _ := procStretchDIBits.Call(
+		hdc,
+		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh), // destination
+		0, 0, uintptr(w), uintptr(h), // source
+		uintptr(unsafe.Pointer(&bits[0])),
+		uintptr(unsafe.Pointer(bi)),
+		diRGBColors,
+		srcCopy,
+	)
+	// 0 is "failed or no rows copied"; GDI_ERROR (-1) is a refused format.
+	// GetLastError is not set by StretchDIBits, so it is not reported: on the
+	// DP27 it held a stale "The segment is already unlocked".
+	return int32(r) > 0
+}
+
+// docOutput, when set, sends jobs to this file instead of the printer. Only
+// tests set it, to drive a real driver without paper.
+var docOutput string
 
 // docInfoGDI mirrors Win32 DOCINFOW. Distinct from docInfo1 (DOC_INFO_1W) in
 // winspool_windows.go: different API, different struct, and conflating them
@@ -192,6 +238,9 @@ func (p *printerDC) startDoc(jobName string) error {
 		cbSize:      int32(unsafe.Sizeof(docInfoGDI{})),
 		lpszDocName: name,
 	}
+	if docOutput != "" {
+		di.lpszOutput, _ = syscall.UTF16PtrFromString(docOutput)
+	}
 	r, _, callErr := procStartDocW.Call(p.hdc, uintptr(unsafe.Pointer(&di)))
 	if int32(r) <= 0 {
 		return fmt.Errorf("print: StartDoc failed: %v", callErr)
@@ -311,21 +360,59 @@ func (p *printerDC) drawImage(img image.Image, scaleToFit bool) error {
 
 	// Halftone gives the best downscale quality. It matters here: a barcode
 	// downscaled with the default mode loses bar edges and stops scanning.
-	procSetStretchBltMode.Call(p.hdc, stretchHalftone)
-
-	r, _, callErr := procStretchDIBits.Call(
-		p.hdc,
-		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh), // destination
-		0, 0, uintptr(w), uintptr(h), // source
-		uintptr(unsafe.Pointer(&pixels[0])),
-		uintptr(unsafe.Pointer(&bi)),
-		diRGBColors,
-		srcCopy,
-	)
-	if int32(r) == 0 {
-		return fmt.Errorf("print: StretchDIBits failed: %v", callErr)
+	// A refused page is tried again (see pageTries): twice as it was, then
+	// with the plain stretch mode, then in strips of rows, which some drivers
+	// take when they will not take the page whole.
+	for try := 1; try <= pageTries; try++ {
+		if try > 1 {
+			time.Sleep(retryPause)
+		}
+		mode := stretchHalftone
+		if try >= 3 {
+			mode = stretchColorOnColor
+		}
+		procSetStretchBltMode.Call(p.hdc, uintptr(mode))
+		if try < pageTries {
+			if stretchDIBits(p.hdc, dx, dy, dw, dh, w, h, pixels, &bi) {
+				return nil
+			}
+			continue
+		}
+		if drawStrips(p.hdc, dx, dy, dw, dh, w, h, pixels) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("print: %w (%d tries)", errPageRefused, pageTries)
+}
+
+// drawStrips puts the page on in strips of stripRows rows, each its own
+// top-down DIB, so no driver has to read part of a bitmap. Strip edges are
+// rounded from the same scale, so strips meet without a gap or an overlap.
+func drawStrips(hdc uintptr, dx, dy, dw, dh, w, h int, pixels []byte) bool {
+	for y0 := 0; y0 < h; y0 += stripRows {
+		y1 := y0 + stripRows
+		if y1 > h {
+			y1 = h
+		}
+		top := dy + y0*dh/h
+		bottom := dy + y1*dh/h
+		if bottom <= top {
+			continue // a strip scaled below one row adds nothing
+		}
+		bi := bitmapInfoHeader{
+			Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+			Width:       int32(w),
+			Height:      int32(-(y1 - y0)),
+			Planes:      1,
+			BitCount:    32,
+			Compression: biRGB,
+			SizeImage:   uint32(w * (y1 - y0) * 4),
+		}
+		if !stretchDIBits(hdc, dx, top, dw, bottom-top, w, y1-y0, pixels[y0*w*4:y1*w*4], &bi) {
+			return false
+		}
+	}
+	return true
 }
 
 // printImages sends a sequence of rendered pages to a printer as one job, on
@@ -344,6 +431,27 @@ func printImagesOn(printer, jobName string, pages []image.Image, opts Options, d
 		jobName = "PrintBridge"
 	}
 
+	// One OS thread from CreateDC to DeleteDC: a printer driver may keep
+	// per-thread state for its device context, and Go otherwise moves a
+	// goroutine between threads at any call.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var err error
+	for try := 1; try <= jobTries; try++ {
+		if try > 1 {
+			time.Sleep(jobPauseFor)
+		}
+		if err = printJob(printer, jobName, pages, devmode); !errors.Is(err, errPageRefused) {
+			return err
+		}
+	}
+	return err
+}
+
+// printJob is one try at the whole job. A failure aborts it (close), so a try
+// that lost a page leaves nothing in the spooler.
+func printJob(printer, jobName string, pages []image.Image, devmode []byte) error {
 	dc, err := openPrinterDCOn(printer, devmode)
 	if err != nil {
 		return err

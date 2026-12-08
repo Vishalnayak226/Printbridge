@@ -269,21 +269,22 @@ func utf16PtrToString(p *uint16) string {
 // operator can act on. Only the states worth surfacing are named; anything
 // else reports as "ready" because an unrecognised bit is not a reason to tell
 // someone their printer is broken.
+const (
+	statusPaused          = 0x00000001
+	statusError           = 0x00000002
+	statusPendingDeletion = 0x00000004
+	statusPaperJam        = 0x00000008
+	statusPaperOut        = 0x00000010
+	statusManualFeed      = 0x00000020
+	statusPaperProblem    = 0x00000040
+	statusOffline         = 0x00000080
+	statusOutOfMemory     = 0x00000200
+	statusDoorOpen        = 0x00400000
+	statusNotAvailable    = 0x00001000
+	statusBusy            = 0x00000200
+)
+
 func describeStatus(status uint32) string {
-	const (
-		statusPaused          = 0x00000001
-		statusError           = 0x00000002
-		statusPendingDeletion = 0x00000004
-		statusPaperJam        = 0x00000008
-		statusPaperOut        = 0x00000010
-		statusManualFeed      = 0x00000020
-		statusPaperProblem    = 0x00000040
-		statusOffline         = 0x00000080
-		statusOutOfMemory     = 0x00000200
-		statusDoorOpen        = 0x00400000
-		statusNotAvailable    = 0x00001000
-		statusBusy            = 0x00000200
-	)
 	switch {
 	case status == 0:
 		return "ready"

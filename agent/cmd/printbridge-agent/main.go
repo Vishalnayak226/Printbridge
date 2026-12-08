@@ -146,17 +146,25 @@ func main() {
 
 	srv := &ws.Server{Handler: a.Handle, Logger: logger}
 
-	ports := ws.DefaultInsecurePorts
+	// With QZ Tray installed, its ports are left to it (qztray.go, ERP 258.5).
+	qzInstalled := qzTrayInstalled()
+	ports := portsLeavingFirst(ws.DefaultInsecurePorts, qzInstalled)
 	if *port != 0 {
 		ports = []int{*port}
+	}
+	// A copy started before QZ Tray was installed sits on the first default
+	// port, so that one is checked too.
+	runningOn := ports[0]
+	if *port == 0 && ports[0] != ws.DefaultInsecurePorts[0] && agentAlreadyRunning(ws.DefaultInsecurePorts[0]) {
+		runningOn = ws.DefaultInsecurePorts[0]
 	}
 
 	// One PrintBridge per user. Without this, opening it from the Start menu
 	// while it is already running - exactly what the guide suggests when the
 	// tray icon is hidden under the ^ arrow - started a SECOND copy on the
 	// next port with a second tray icon, which looks like something is broken.
-	if agentAlreadyRunning(ports[0]) {
-		logger.Printf("PrintBridge is already running on port %d - not starting a second copy", ports[0])
+	if agentAlreadyRunning(runningOn) {
+		logger.Printf("PrintBridge is already running on port %d - not starting a second copy", runningOn)
 		// A wake from the ERP's printbridge: link finds it running whenever
 		// the page only missed it for a moment, and the logon start finds it
 		// running when the ERP woke it first; nothing to tell anyone. The box
@@ -174,6 +182,10 @@ func main() {
 	}
 
 	logger.Printf("%s %s listening on ws://127.0.0.1:%d", agent.ProductName, agent.BuildVersion, bound)
+	if qzInstalled && *port == 0 {
+		logger.Printf("QZ Tray is installed: ports %d and %d are left to it",
+			ws.DefaultInsecurePorts[0], ws.DefaultSecurePorts[0])
+	}
 
 	// wss:// as well, so pages served over https:// can reach us at all.
 	// A failure here is reported but not fatal: plain-http pages still work,
@@ -188,7 +200,7 @@ func main() {
 	if !*noTLS && !needsTLS(origins) {
 		logger.Printf("wss:// not needed: the ERP is served over plain http")
 	} else if !*noTLS {
-		securePorts := ws.DefaultSecurePorts
+		securePorts := portsLeavingFirst(ws.DefaultSecurePorts, qzInstalled)
 		if *securePort != 0 {
 			securePorts = []int{*securePort}
 		}

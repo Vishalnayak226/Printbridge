@@ -125,6 +125,21 @@ nobody is looking.
 `getVersion` must be the first call, before the certificate is sent — the
 handshake order matches the official client and the agent is strict about it.
 
+From 0.3.3 on Windows, `print` first asks Windows whether the printer would
+print now. Windows holds a job for a USB printer that is unplugged or off and
+prints it whenever the printer is next plugged in, so such a job is refused
+instead, with the reason as the error, ready to show to the user:
+
+- `The printer "<name>" is off or unplugged.`: a USB queue with no printer on
+  its port, or a queue Windows has marked offline;
+- `The printer "<name>" is set to Use Printer Offline in Windows.`: a USB
+  printer that is plugged in, with that box ticked;
+- `The printer "<name>" is paused in Windows.`
+
+Paper-out, jam and other error bits do not refuse a job: Windows clears them
+for a USB printer only when a job goes through. Anything Windows cannot answer
+lets the job through, as before.
+
 Any web page can open the socket. From 0.3.2 a page the agent does not trust
 (address not allowed, certificate not trusted) gets `getVersion` and nothing
 else: the unsigned `websocket.getNetworkInfo` and `printers.getStatus` refuse

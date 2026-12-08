@@ -26,7 +26,7 @@ import (
 const (
 	Version      = "2.3.0"
 	ProductName  = "PrintBridge"
-	BuildVersion = "0.3.2"
+	BuildVersion = "0.3.4"
 )
 
 // Agent holds the shared state behind the call handlers.
@@ -344,6 +344,14 @@ func (a *Agent) print(req *ws.Request) error {
 	jobName := p.Options.JobName
 	if jobName == "" {
 		jobName = ProductName
+	}
+
+	// Ask first: a printer that is off or unplugged would hold the job and
+	// print it later, when nobody expects it.
+	if rc, ok := a.Printer.(print.ReadyChecker); ok {
+		if err := rc.Ready(name); err != nil {
+			return err
+		}
 	}
 
 	copies := p.Options.CopyCount()

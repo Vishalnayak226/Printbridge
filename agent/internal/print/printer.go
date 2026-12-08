@@ -70,6 +70,15 @@ type Job struct {
 	Items       []DataItem
 }
 
+// ReadyChecker is a backend that can say, before a job, whether the printer
+// would print it now. A job sent to an unplugged printer waits in the OS
+// queue and comes out whenever the printer is next plugged in, long after the
+// page was told it printed, so the job is refused instead with the reason.
+// A backend that cannot tell does not implement it and prints as before.
+type ReadyChecker interface {
+	Ready(printer string) error
+}
+
 // Backend is the per-platform implementation.
 type Backend interface {
 	// List returns every installed print queue.
