@@ -26,7 +26,7 @@ import (
 const (
 	Version      = "2.3.0"
 	ProductName  = "PrintBridge"
-	BuildVersion = "0.3.4"
+	BuildVersion = "0.3.5"
 )
 
 // Agent holds the shared state behind the call handlers.
