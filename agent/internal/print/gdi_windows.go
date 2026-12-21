@@ -73,22 +73,39 @@ const (
 // aborted try is dropped whole and nothing of it reaches the paper. Only a
 // held job is started again; a queue that cannot hold one (it prints
 // directly) fails with what to change instead of printing labels twice.
+//
+// ERP 623.1: on minn's DP27 a page refused once stays refused for that whole
+// job, whatever is drawn, and a fresh job is as likely to go through as the
+// first. Three fresh runs of every page still lost 23 of 55 runs on
+// 2026-12-18. So on a label printer a refused run goes page by page instead
+// (printPageJobs): each page is its own held job, drawn once and sent afresh
+// up to pageJobTries times, and none is let go until all are in. The DP27
+// driver sends the same bytes either way. The ERP page (print-agent.js) stops
+// waiting after 30 s and the operator prints again, so a run that is not in
+// by runLimit gives up with nothing printed.
 const (
-	pageTries   = 4
-	jobTries    = 3
-	stripRows   = 64 // rows per strip on the last page try
-	retryPause  = 150 * time.Millisecond
-	jobPauseFor = 500 * time.Millisecond
+	pageTries    = 4
+	jobTries     = 3
+	pageJobTries = 12
+	stripRows    = 64 // rows per strip on the last page try
+	retryPause   = 150 * time.Millisecond
+	jobPauseFor  = 500 * time.Millisecond
+	runLimit     = 24 * time.Second
 )
 
 // errPageRefused marks a page the driver would not take on any try; only that
 // failure starts the job again.
 var errPageRefused = errors.New("the printer driver did not take the page")
 
+// errNotHeld is a page job the queue would not hold: it is aborted before
+// anything is drawn, since it would print ahead of the pages before it.
+var errNotHeld = errors.New("the Windows queue did not hold the page")
+
 // SetJob controls and the queue attribute that bypasses the spooler.
 const (
 	jobControlPause   = 1
 	jobControlResume  = 2
+	jobControlDelete  = 5
 	printerAttrDirect = 0x00000002 // PRINTER_ATTRIBUTE_DIRECT
 )
 
@@ -146,6 +163,13 @@ func (j *heldJob) release() error {
 	return nil
 }
 
+// drop deletes a finished job that is still held, so it never prints.
+func (j *heldJob) drop() {
+	if j != nil && j.h != 0 {
+		procSetJobW.Call(j.h, uintptr(j.id), 0, 0, jobControlDelete)
+	}
+}
+
 // close lets go of the queue handle; a job not released stays as it is, and
 // the abort that follows a failed try deletes it.
 func (j *heldJob) close() {
@@ -175,8 +199,9 @@ var stretchDIBits = func(hdc uintptr, dx, dy, dw, dh, w, h int, bits []byte, bi 
 		srcCopy,
 	)
 	// 0 is "failed or no rows copied"; GDI_ERROR (-1) is a refused format.
-	// GetLastError is not set by StretchDIBits, so it is not reported: on the
-	// DP27 it held a stale "The segment is already unlocked".
+	// StretchDIBits is not documented to set an error code, so none is
+	// reported. On minn's DP27 it was always "The segment is already
+	// unlocked" (158), set during the call: Go clears the code before it.
 	return int32(r) > 0
 }
 
@@ -215,6 +240,7 @@ type printerDC struct {
 	started  bool
 	pageOpen bool
 	jobID    uint32 // the spooler's job, from StartDoc
+	drawOnce bool   // a refused page is not drawn again (printPageJobs)
 }
 
 // openPrinterDC creates a device context for a named printer, on its default
@@ -463,6 +489,9 @@ func (p *printerDC) drawImage(img image.Image, scaleToFit bool) error {
 			if stretchDIBits(p.hdc, dx, dy, dw, dh, w, h, pixels, &bi) {
 				return nil
 			}
+			if p.drawOnce {
+				return fmt.Errorf("print: %w", errPageRefused)
+			}
 			continue
 		}
 		if drawStrips(p.hdc, dx, dy, dw, dh, w, h, pixels) {
@@ -524,6 +553,7 @@ func printImagesOn(printer, jobName string, pages []image.Image, opts Options, d
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	giveUp := time.Now().Add(runLimit)
 	var err error
 	for try := 1; try <= jobTries; try++ {
 		if try > 1 {
@@ -536,8 +566,69 @@ func printImagesOn(printer, jobName string, pages []image.Image, opts Options, d
 		if !held {
 			return errDirectQueue(err)
 		}
+		if isLabelPrinter(printer) {
+			return printPageJobs(printer, jobName, pages, devmode, giveUp)
+		}
 	}
 	return err
+}
+
+// isLabelPrinter reports whether a refused run may go page by page: on a desk
+// printer that would part the two sides of a sheet. A variable for tests.
+var isLabelPrinter = func(printer string) bool {
+	dpi, printableW, _ := printerGeometry(printer)
+	return isNarrowPrinter(printableW, dpi)
+}
+
+// printPageJobs prints each page as a job of its own, for a driver that
+// refuses a page now and then (623.1). Every job stays held until the last
+// page is in, then they are let go in page order. A page lost on every try,
+// or a run not in by giveUp, deletes them all: the run prints whole or not at
+// all.
+func printPageJobs(printer, jobName string, pages []image.Image, devmode []byte, giveUp time.Time) error {
+	jobs := make([]*heldJob, 0, len(pages))
+	defer func() {
+		for _, j := range jobs {
+			j.close()
+		}
+	}()
+	dropFrom := func(i int) {
+		for _, j := range jobs[i:] {
+			j.drop()
+		}
+	}
+
+	for n := 1; n <= len(pages); n++ {
+		for try := 1; ; try++ {
+			if time.Now().After(giveUp) {
+				dropFrom(0)
+				return fmt.Errorf("print: page %d of %d: the printer driver is too slow taking the pages; nothing printed, print fewer labels at a time", n, len(pages))
+			}
+			job, err := spoolJob(printer, fmt.Sprintf("%s (%d/%d)", jobName, n, len(pages)), pages, devmode, n)
+			if err == nil {
+				jobs = append(jobs, job)
+				break
+			}
+			again := errors.Is(err, errPageRefused) || errors.Is(err, errNotHeld)
+			if !again || try == pageJobTries {
+				dropFrom(0)
+				_, attrs, _, _ := printerState(printer)
+				return fmt.Errorf("%w · sent %d times on its own, nothing printed · queue settings %#x", err, try, attrs)
+			}
+			time.Sleep(min(time.Duration(try)*retryPause, jobPauseFor))
+		}
+	}
+
+	for i, j := range jobs {
+		if err := j.release(); err != nil {
+			dropFrom(i)
+			if i == 0 {
+				return err
+			}
+			return fmt.Errorf("pages 1 to %d printed, the rest did not: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // printJob is one try at the whole job, held in the queue until its last page
@@ -545,35 +636,59 @@ func printImagesOn(printer, jobName string, pages []image.Image, opts Options, d
 // page leaves nothing in the spooler and nothing on the paper. held reports
 // whether the queue held it.
 func printJob(printer, jobName string, pages []image.Image, devmode []byte) (held bool, err error) {
+	job, err := spoolJob(printer, jobName, pages, devmode, 0)
+	if err != nil {
+		return job != nil, err
+	}
+	defer job.close()
+	return job != nil, job.release()
+}
+
+// spoolJob puts one job in the queue and leaves it held there: every page, or
+// just page only when that is not 0. A page on its own must be held. job is
+// nil when the queue did not hold it; after an error it is already closed and
+// says only that the try was held.
+func spoolJob(printer, jobName string, pages []image.Image, devmode []byte, only int) (job *heldJob, err error) {
 	dc, err := openPrinterDCOn(printer, devmode)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer dc.close()
+	dc.drawOnce = only != 0
 
 	if err := dc.startDoc(jobName); err != nil {
-		return false, err
+		return nil, err
 	}
-	job := holdJob(printer, dc.jobID)
-	defer job.close()
-	held = job != nil
+	job = holdJob(printer, dc.jobID)
+	defer func() {
+		if err != nil {
+			job.close()
+		}
+	}()
+	if only != 0 && job == nil {
+		return nil, fmt.Errorf("print: page %d: %w", only, errNotHeld)
+	}
 
 	for i, page := range pages {
+		if only != 0 && i+1 != only {
+			continue
+		}
 		if err := dc.startPage(); err != nil {
-			return held, fmt.Errorf("print: page %d: %w", i+1, err)
+			return job, fmt.Errorf("print: page %d: %w", i+1, err)
 		}
 		if err := dc.drawImage(page, true); err != nil {
-			return held, fmt.Errorf("print: page %d: %w", i+1, err)
+			return job, fmt.Errorf("print: page %d: %w", i+1, err)
 		}
 		if err := dc.endPage(); err != nil {
-			return held, fmt.Errorf("print: page %d: %w", i+1, err)
+			return job, fmt.Errorf("print: page %d: %w", i+1, err)
 		}
 	}
 
 	if err := dc.endDoc(); err != nil {
-		return held, err
+		job.drop() // past EndDoc there is no abort, and it would stay held
+		return job, err
 	}
-	return held, job.release()
+	return job, nil
 }
 
 // PrinterDPI reports a printer's reported resolution, used to decide how

@@ -51,9 +51,10 @@ func refusingDriver(t *testing.T, refuse func(n int, c stretchCall, pageH int) b
 	}
 	// A job written to a file cannot be held (holdJob), so these stand in a
 	// queue that holds: a held try that lost a page is started again.
-	realHold := holdJob
+	realHold, realLabel := holdJob, isLabelPrinter
 	holdJob = func(string, uint32) *heldJob { return &heldJob{} }
-	t.Cleanup(func() { stretchDIBits = real; docOutput = ""; holdJob = realHold })
+	isLabelPrinter = func(string) bool { return false } // whole-run tests; the page-by-page ones say true
+	t.Cleanup(func() { stretchDIBits = real; docOutput = ""; holdJob = realHold; isLabelPrinter = realLabel })
 	return calls
 }
 
@@ -174,6 +175,109 @@ func TestQueueThatCannotHoldIsNotRestarted(t *testing.T) {
 	t.Logf("operator sees: %v", err)
 }
 
+// ERP 623.1: on a label printer a run that lost a page goes page by page, and
+// a page refused again costs a fresh job for that page only.
+func TestRefusedLabelRunGoesPageByPage(t *testing.T) {
+	// The whole run loses page 2: three whole tries (calls 2-4), then the
+	// first strip (5). On its own, page 2 loses its first two jobs (7, 8),
+	// one draw each, and goes in on the third.
+	calls := refusingDriver(t, func(n int, _ stretchCall, _ int) bool { return n >= 2 && n <= 5 || n == 7 || n == 8 })
+	isLabelPrinter = func(string) bool { return true }
+	if err := printImagesOn(testPrinter, "pb-test", labelPages(3), Options{}, nil); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if want := 1 + pageTries + 1 + 3 + 1; len(*calls) != want {
+		t.Errorf("calls = %d, want %d", len(*calls), want)
+	}
+	printed(t)
+}
+
+// A label page the driver never takes ends the run after its own tries, and
+// says nothing printed.
+func TestLabelPageNeverTaken(t *testing.T) {
+	calls := refusingDriver(t, func(int, stretchCall, int) bool { return true })
+	isLabelPrinter = func(string) bool { return true }
+	err := printImagesOn(testPrinter, "pb-test", labelPages(2), Options{}, nil)
+	if !errors.Is(err, errPageRefused) || !strings.Contains(err.Error(), "nothing printed") {
+		t.Fatalf("err = %v, want a refused page and nothing printed", err)
+	}
+	if want := pageTries + pageJobTries; len(*calls) != want {
+		t.Errorf("calls = %d, want %d", len(*calls), want)
+	}
+	t.Logf("operator sees: %v", err)
+}
+
+// A run that is not in before the ERP page stops waiting gives up, even when
+// no page is refused: printed later, it would come out twice.
+func TestSlowPageJobsGiveUp(t *testing.T) {
+	calls := refusingDriver(t, func(int, stretchCall, int) bool { return false })
+	err := printPageJobs(testPrinter, "pb-test", labelPages(2), nil, time.Now().Add(-time.Second))
+	if err == nil || !strings.Contains(err.Error(), "nothing printed") || len(*calls) != 0 {
+		t.Fatalf("err = %v after %d draws, want nothing printed and none", err, len(*calls))
+	}
+}
+
+// On a real queue: while the pages go in one by one every job is held, then
+// all are let go in page order; a run that loses a page for good leaves the
+// queue empty.
+func TestPageJobsAreHeldThenLetGoTogether(t *testing.T) {
+	printer := offlinePrinter(t)
+	names := []string{"pb-pages (1/3)", "pb-pages (2/3)", "pb-pages (3/3)"}
+	real := stretchDIBits
+	t.Cleanup(func() {
+		stretchDIBits = real
+		for _, n := range names {
+			deleteJob(t, printer, n)
+		}
+	})
+	var n, page3 int
+	never := false
+	stretchDIBits = func(hdc uintptr, dx, dy, dw, dh, w, h int, bits []byte, bi *bitmapInfoHeader) bool {
+		n++
+		if n <= pageTries {
+			return false // the whole run loses page 1
+		}
+		if _, found, _ := jobOf(t, printer, names[2]); found {
+			page3++
+			for _, before := range names[:2] {
+				if st, found, _ := jobOf(t, printer, before); !found || st&jobStatusPaused == 0 {
+					t.Errorf("%s: found %v, status %#x while page 3 went in; want it held", before, found, st)
+				}
+			}
+			if never {
+				return false
+			}
+		}
+		return real(hdc, dx, dy, dw, dh, w, h, bits, bi)
+	}
+	if err := printImagesOn(printer, "pb-pages", labelPages(3), Options{}, nil); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if page3 == 0 {
+		t.Error("page 3 was never seen going in on its own")
+	}
+	var last uint32
+	for _, name := range names {
+		st, found, id := jobOf(t, printer, name)
+		if !found || st&jobStatusPaused != 0 || id <= last {
+			t.Errorf("%s: found %v, status %#x, job %d after %d; want it let go, in page order", name, found, st, id, last)
+		}
+		last = id
+		deleteJob(t, printer, name)
+	}
+
+	n, never = 0, true
+	if err := printImagesOn(printer, "pb-pages", labelPages(3), Options{}, nil); !errors.Is(err, errPageRefused) {
+		t.Fatalf("err = %v, want a refused page", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	for _, name := range names {
+		if st, found, _ := jobOf(t, printer, name); found {
+			t.Errorf("%s is still in the queue (status %#x) after the run failed", name, st)
+		}
+	}
+}
+
 // ERP 588.1, on a real queue: PB_TEST_OFFLINE_PRINTER names a queue whose
 // printer is unplugged (on the dev laptop the DP27 driver's "LD0801 Label
 // Printer"), so its jobs wait and print nothing; each test deletes its own.
@@ -250,10 +354,7 @@ func offlinePrinter(t *testing.T) string {
 	return printer
 }
 
-const (
-	jobStatusPaused  = 0x00000001
-	jobControlDelete = 5
-)
+const jobStatusPaused = 0x00000001
 
 var procEnumJobsW = winspool.NewProc("EnumJobsW")
 
